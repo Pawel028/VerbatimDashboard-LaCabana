@@ -1,0 +1,18 @@
+# secrets
+.env
+# guest data: never commit
+data/
+*.xlsx
+*.xls
+*.csv
+!staff_roster.csv
+*.pkl
+.cache/
+# notebooks contain guest comments in their outputs and the LLM label cache
+Notebooks/
+notebooks/
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/

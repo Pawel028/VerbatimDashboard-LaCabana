@@ -1,0 +1,7 @@
+# Dashboard + analysis notebook. The server uses requirements-app.txt only.
+-r requirements-app.txt
+# For the analysis notebook (lacabana-dashboard/Notebooks/Dashboard_Metrics_and_LLM_vs_NLP.ipynb) only:
+anthropic>=2.0
+notebook
+ipykernel
+nbformat>=4.2

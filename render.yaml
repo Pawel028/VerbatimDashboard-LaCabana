@@ -1,0 +1,29 @@
+# Render Blueprint for the La Cabana dashboard.
+# The Excel workbook is NOT in git: it lives on the persistent disk and is uploaded
+# by an admin at https://<your-service>.onrender.com/admin/data after the first deploy.
+services:
+  - type: web
+    name: lacabana-dashboard
+    runtime: python
+    plan: 0.5c-512mb         # $7/month; a persistent disk needs a paid plan, and paid services never sleep
+    region: singapore        # closest Render region to Goa
+    buildCommand: pip install -r requirements-app.txt
+    startCommand: gunicorn wsgi:app --workers 1 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT
+    healthCheckPath: /login
+    disk:
+      name: lacabana-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: LACABANA_DATA_DIR
+        value: /var/data/workbooks
+      - key: LACABANA_CACHE_DIR
+        value: /var/data/cache
+      - key: SECRET_KEY
+        generateValue: true
+      - key: SESSION_MINUTES
+        value: "480"
+      - key: DASHBOARD_USERS      # paste from `python set_password.py` (name=hash;name2=hash2)
+        sync: false
+      - key: DASHBOARD_ADMINS     # user names allowed to upload data, e.g. pawel
+        sync: false
