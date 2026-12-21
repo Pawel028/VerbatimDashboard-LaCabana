@@ -6,11 +6,15 @@ import plotly.graph_objects as go
 import plotly.io as pio
 from plotly.subplots import make_subplots
 
+from .schema import CHANNELS, REVIEW_SITES
+
 # Brand colours: Goa beach (deep sea teal, sand, coral). Categorical slots validated for colour-blind separation.
 OCEAN, CORAL, INDIGO, GOLD = "#00809A", "#E0703E", "#5B57B5", "#B8860B"
 INK, INK_SOFT, MUTED, GRID, SAND = "#17323A", "#4B6168", "#8A9A9E", "#E8E2D6", "#F7F3EC"
 POS, NEU, NEG = "#0F7C8C", "#B9B4AA", "#C8553D"
 PLATFORM_COLORS = {"Google": OCEAN, "Instagram": CORAL, "Facebook": INDIGO}
+# Colour by channel (4 hues, colour-blind safe in CHANNELS order): Google, the other review sites, Facebook, Instagram.
+CHANNEL_COLORS = {"Google": OCEAN, "Travel sites": GOLD, "Instagram": CORAL, "Facebook": INDIGO}
 SENTIMENT_COLORS = {"Positive": POS, "Neutral": NEU, "Negative": NEG}
 SENTIMENT_ORDER = ["Negative", "Neutral", "Positive"]
 
@@ -46,25 +50,25 @@ def _bar_style(fig: go.Figure) -> go.Figure:
 
 # ------------------------------------------------------------------ overview
 def volume_by_year(v: pd.DataFrame) -> go.Figure:
-    d = v.groupby(["year", "platform"]).size().rename("n").reset_index()
+    d = v.groupby(["year", "channel"]).size().rename("n").reset_index()
     if d.empty:
         return empty()
     fig = go.Figure()
-    for p in ["Google", "Instagram", "Facebook"]:
-        s = d[d.platform == p]
+    for p in CHANNELS:
+        s = d[d.channel == p]
         if len(s):
-            fig.add_bar(x=s.year, y=s.n, name=p, marker_color=PLATFORM_COLORS[p],
+            fig.add_bar(x=s.year, y=s.n, name=p, marker_color=CHANNEL_COLORS[p],
                         hovertemplate=f"<b>{p}</b> %{{x}}<br>%{{y:,}} voices<extra></extra>")
     fig.update_layout(barmode="stack", height=300, xaxis=dict(dtick=1))
     return _bar_style(fig)
 
 
 def rating_by_year(v: pd.DataFrame) -> go.Figure:
-    g = v[(v.platform == "Google") & v.rating.notna()]
+    g = v[(v.platform.isin(REVIEW_SITES)) & v.rating.notna()]
     d = g.groupby("year").agg(avg=("rating", "mean"), n=("rating", "size")).reset_index()
     d = d[d.n >= 10]
     if d.empty:
-        return empty("Not enough Google reviews in this range")
+        return empty("Not enough reviews in this range")
     fig = go.Figure(go.Scatter(
         x=d.year, y=d.avg, mode="lines+markers", line=dict(color=OCEAN, width=2.5),
         marker=dict(size=9, color=OCEAN, line=dict(color="white", width=2)),
@@ -76,6 +80,27 @@ def rating_by_year(v: pd.DataFrame) -> go.Figure:
     lo = min(3.5, d.avg.min() - 0.15)
     fig.update_layout(height=300, xaxis=dict(dtick=1), yaxis=dict(range=[lo, 5], tickformat=".1f"))
     return fig
+
+
+def rating_by_site(v: pd.DataFrame, min_n: int = 10) -> go.Figure:
+    """Average stars per review site, one hue, review count in the label."""
+    g = v[v.platform.isin(REVIEW_SITES) & v.rating.notna()]
+    d = g.groupby("platform").rating.agg(["mean", "size"])
+    d = d[d["size"] >= min_n].sort_values("mean")
+    if d.empty:
+        return empty("No reviews in this range")
+    overall = g.rating.mean()
+    fig = go.Figure(go.Bar(
+        y=d.index, x=d["mean"], orientation="h", marker_color=OCEAN, customdata=d["size"],
+        text=[f"{m:.2f} ★ · {n:,}" for m, n in zip(d["mean"], d["size"])], textposition="outside", cliponaxis=False,
+        textfont=dict(color=INK_SOFT),
+        hovertemplate="<b>%{y}</b><br>%{x:.2f} ★ average<br>%{customdata:,} reviews<extra></extra>"))
+    fig.add_vline(x=overall, line=dict(color=MUTED, dash="dot", width=1.5))
+    fig.add_annotation(x=overall, y=1, yref="paper", yanchor="bottom", text=f"All sites {overall:.2f}",
+                       showarrow=False, font=dict(size=11, color=MUTED))
+    fig.update_layout(height=60 + 40 * len(d), margin=dict(l=96, r=90, t=26, b=40),
+                      xaxis=dict(range=[1, 5], gridcolor=GRID), yaxis=dict(gridcolor="rgba(0,0,0,0)"))
+    return _bar_style(fig)
 
 
 def sentiment_mix(v: pd.DataFrame, by: str = "platform", order: list | None = None) -> go.Figure:
@@ -99,10 +124,11 @@ def sentiment_mix(v: pd.DataFrame, by: str = "platform", order: list | None = No
 
 
 def rating_distribution(v: pd.DataFrame) -> go.Figure:
-    g = v[(v.platform == "Google") & v.rating.notna()]
+    g = v[(v.platform.isin(REVIEW_SITES)) & v.rating.notna()]
     if g.empty:
-        return empty("No Google reviews in this range")
-    d = g.rating.value_counts().reindex([5, 4, 3, 2, 1], fill_value=0)
+        return empty("No reviews in this range")
+    stars = (g.rating + 0.5).clip(1, 5).astype(int)    # 4.5 (9/10 on Booking.com) counts as 5
+    d = stars.value_counts().reindex([5, 4, 3, 2, 1], fill_value=0)
     colors = [POS, POS, NEU, NEG, NEG]
     fig = go.Figure(go.Bar(
         y=[f"{int(s)} ★" for s in d.index], x=d.values, orientation="h", marker_color=colors,
@@ -143,9 +169,9 @@ def _nice_step(mx: float) -> int:
 
 
 def theme_rating_impact(m: pd.DataFrame, overall: float) -> go.Figure:
-    g = m[m.platform == "Google"].dropna(subset=["rating"])
+    g = m[m.platform.isin(REVIEW_SITES)].dropna(subset=["rating"])
     if g.empty:
-        return empty("Needs Google reviews in the selected range")
+        return empty("Needs reviews in the selected range")
     d = g.groupby(["theme", "tone"]).rating.agg(["mean", "size"]).unstack()
     rows = []
     for theme in d.index:
@@ -174,13 +200,13 @@ def theme_rating_impact(m: pd.DataFrame, overall: float) -> go.Figure:
     fig.add_vline(x=overall, line=dict(color=MUTED, dash="dot", width=1),
                   annotation_text=f"Average {overall:.2f}", annotation_position="bottom left",
                   annotation_font=dict(color=MUTED, size=11))
-    fig.update_layout(height=440, xaxis=dict(range=[1, 5.1], gridcolor=GRID, title="Average Google rating ★"),
+    fig.update_layout(height=440, xaxis=dict(range=[1, 5.1], gridcolor=GRID, title="Average rating ★"),
                       yaxis=dict(gridcolor="rgba(0,0,0,0)"))
     return fig
 
 
 def subratings_trend(v: pd.DataFrame) -> go.Figure:
-    g = v[v.platform == "Google"]
+    g = v[v.platform.isin(REVIEW_SITES)]
     cols = {"sub_rooms": "Rooms", "sub_service": "Service", "sub_location": "Location"}
     d = g.groupby("year")[list(cols)].agg(["mean", "count"])
     if d.empty or g[list(cols)].notna().sum().sum() == 0:
@@ -201,7 +227,7 @@ def subratings_trend(v: pd.DataFrame) -> go.Figure:
 
 
 def highlights_impact(v: pd.DataFrame) -> go.Figure:
-    g = v[(v.platform == "Google") & v.rating.notna()]
+    g = v[(v.platform.isin(REVIEW_SITES)) & v.rating.notna()]
     tags = g.explode("highlights").dropna(subset=["highlights"])
     if tags.empty:
         return empty("No hotel highlight tags in this range")
@@ -344,7 +370,7 @@ def median_likes(posts: pd.DataFrame) -> go.Figure:
 
 # ------------------------------------------------------------------ segments
 def segment_rating(v: pd.DataFrame, col: str, order: list[str]) -> go.Figure:
-    g = v[(v.platform == "Google") & v[col].notna() & v.rating.notna()]
+    g = v[(v.platform.isin(REVIEW_SITES)) & v[col].notna() & v.rating.notna()]
     if g.empty:
         return empty("No tagged reviews in this range")
     d = g.groupby(col).rating.agg(["mean", "size"]).reindex([o for o in order if o in g[col].unique()])
@@ -357,7 +383,7 @@ def segment_rating(v: pd.DataFrame, col: str, order: list[str]) -> go.Figure:
 
 
 def segment_theme_heatmap(v: pd.DataFrame, m: pd.DataFrame) -> go.Figure:
-    g = v[(v.platform == "Google") & v.travel_group.notna()][["id", "travel_group"]]
+    g = v[(v.platform.isin(REVIEW_SITES)) & v.travel_group.notna()][["id", "travel_group"]]
     j = m.merge(g, on="id")
     if j.empty:
         return empty("No tagged reviews in this range")
@@ -389,23 +415,23 @@ def _period_axis(freq: str) -> dict:
 
 
 def trend_volume(v: pd.DataFrame, freq: str) -> go.Figure:
-    d = v[v.date.notna()].assign(p=lambda x: _period(x.date, freq)).groupby(["p", "platform"]).size().rename("n").reset_index()
+    d = v[v.date.notna()].assign(p=lambda x: _period(x.date, freq)).groupby(["p", "channel"]).size().rename("n").reset_index()
     if d.empty:
         return empty()
     fig = go.Figure()
-    for p in ["Google", "Instagram", "Facebook"]:
-        s = d[d.platform == p]
+    for p in CHANNELS:
+        s = d[d.channel == p]
         if len(s):
-            fig.add_bar(x=s.p, y=s.n, name=p, marker_color=PLATFORM_COLORS[p],
+            fig.add_bar(x=s.p, y=s.n, name=p, marker_color=CHANNEL_COLORS[p],
                         hovertemplate=f"<b>{p}</b> %{{x|%b %Y}}<br>%{{y:,}} voices<extra></extra>")
     fig.update_layout(barmode="stack", height=320, xaxis=_period_axis(freq))
     return _bar_style(fig)
 
 
 def trend_rating(v: pd.DataFrame, freq: str, min_n: int = 5) -> go.Figure:
-    g = v[(v.platform == "Google") & v.rating.notna() & v.date.notna()]
+    g = v[(v.platform.isin(REVIEW_SITES)) & v.rating.notna() & v.date.notna()]
     if g.empty:
-        return empty("Needs Google reviews (switch Google on)")
+        return empty("Needs review sites (switch one on)")
     d = g.assign(p=_period(g.date, freq)).groupby("p").rating.agg(["mean", "size"])
     d = d[d["size"] >= min_n]
     if d.empty:
@@ -424,8 +450,8 @@ def trend_net_sentiment(v: pd.DataFrame, freq: str, min_n: int = 10) -> go.Figur
     if s.empty:
         return empty()
     fig = go.Figure()
-    for p in ["Google", "Instagram", "Facebook"]:
-        t = s[s.platform == p]
+    for p in CHANNELS:
+        t = s[s.channel == p]
         if t.empty:
             continue
         d = t.groupby("p").agg(n=("sentiment", "size"), pos=("sentiment", lambda x: (x == "Positive").mean()),
@@ -434,8 +460,8 @@ def trend_net_sentiment(v: pd.DataFrame, freq: str, min_n: int = 10) -> go.Figur
         if d.empty:
             continue
         d["net"] = d.pos - d.neg
-        fig.add_scatter(x=d.index, y=d.net, mode="lines+markers", name=p, line=dict(color=PLATFORM_COLORS[p], width=2.5),
-                        marker=dict(size=8, color=PLATFORM_COLORS[p], line=dict(color="white", width=2)),
+        fig.add_scatter(x=d.index, y=d.net, mode="lines+markers", name=p, line=dict(color=CHANNEL_COLORS[p], width=2.5),
+                        marker=dict(size=8, color=CHANNEL_COLORS[p], line=dict(color="white", width=2)),
                         customdata=list(zip(d.pos, d.neg, d.n)),
                         hovertemplate=f"<b>{p}</b> %{{x|%b %Y}}<br>Net %{{y:+.0%}}<br>Positive %{{customdata[0]:.0%}} · "
                                       f"Negative %{{customdata[1]:.0%}}<br>%{{customdata[2]:,}} voices<extra></extra>")

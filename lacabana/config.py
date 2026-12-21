@@ -18,6 +18,7 @@ if load_dotenv:
 DATA_DIR = Path(os.environ["LACABANA_DATA_DIR"]) if os.environ.get("LACABANA_DATA_DIR") else None
 CACHE_DIR = Path(os.environ.get("LACABANA_CACHE_DIR") or ROOT / ".cache")
 WORKBOOK_GLOB = "La Cabana Social Comments*.xlsx"
+PICKLE_GLOB = "lacabana_data*.pkl"
 
 
 def workbook_path() -> Path:
@@ -61,4 +62,14 @@ def has_workbook() -> bool:
         return workbook_path().exists()
     except FileNotFoundError:
         return False
+
+
+def has_data() -> bool:
+    """A dashboard pickle or a workbook is available."""
+    if os.environ.get("LACABANA_PICKLE"):
+        return Path(os.environ["LACABANA_PICKLE"]).exists()
+    for folder in ([DATA_DIR] if DATA_DIR else []) + [ROOT / "data"]:
+        if any(Path(folder).glob(PICKLE_GLOB)):
+            return True
+    return has_workbook()
 SESSION_MINUTES = int(os.environ.get("SESSION_MINUTES", "480"))

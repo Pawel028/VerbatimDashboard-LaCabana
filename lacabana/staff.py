@@ -17,7 +17,7 @@ import pandas as pd
 from . import config, nlp
 
 ROSTER_PATH = config.ROOT / "staff_roster.csv"
-_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|\n+|\s*\|\s*")
+_SENTENCE_RE = re.compile(r"(?<=[.!?])(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bMrs\.)\s+|\n+|\s*\|\s*")
 
 
 @dataclass
@@ -81,9 +81,9 @@ def tone(text: str, pattern: re.Pattern, rating) -> str:
 def find_mentions(reviews: pd.DataFrame) -> pd.DataFrame:
     """One row per (review, staff member) for reviews that name someone from the roster."""
     people = roster()
-    cols = ["id", "staff", "team", "date", "year", "rating", "tone", "snippet", "others"]
+    cols = ["id", "platform", "staff", "team", "date", "year", "rating", "tone", "snippet", "others"]
     rows = []
-    for r in reviews[["id", "date", "year", "rating", "text"]].itertuples(index=False):
+    for r in reviews[["id", "platform", "date", "year", "rating", "text"]].itertuples(index=False):
         found = []
         for p in people:
             text = p.ignore.sub(" ", r.text) if p.ignore else r.text
@@ -92,7 +92,7 @@ def find_mentions(reviews: pd.DataFrame) -> pd.DataFrame:
             sents = [s for s in _sentences(text) if p.pattern.search(s)] or [text]
             found.append((p, sents))
         for p, sents in found:
-            rows.append((r.id, p.name, p.team, r.date, r.year, r.rating, tone(text, p.pattern, r.rating), " … ".join(sents),
+            rows.append((r.id, r.platform, p.name, p.team, r.date, r.year, r.rating, tone(text, p.pattern, r.rating), " … ".join(sents),
                          len(found) - 1))
     return pd.DataFrame(rows, columns=cols)
 

@@ -3,26 +3,31 @@
 A client-facing voice-of-customer dashboard (Plotly Dash) for La Cabana Beach & Spa,
 Ashwem, North Goa, with a sign-in page. Built from scratch, separate from `voc-platform`.
 
-It reads the social comments workbook (`La Cabana Social Comments*.xlsx`): 4,929 Google
-reviews, Instagram and Facebook comments, Instagram posts and reels, Facebook reels.
+It shows reviews from Google, TripAdvisor, MakeMyTrip, Booking.com, Agoda and Goibibo, plus
+Instagram and Facebook comments, posts and reels, from the social comments workbook
+(`La Cabana Social Comments*.xlsx`). A review posted on several sites is counted once.
+
+**Data flow:** workbook → `build_pickle.py` or the notebook `Notebooks/Build_and_Verify_Dashboard_Pickle.ipynb`
+(where you can change the analysis) → a checked data file `lacabana_data….pkl` → uploaded by an admin
+on the dashboard's Data page. The file format is in [docs/pickle-format.md](docs/pickle-format.md).
 
 ## Pages
 
 | Page | What it answers |
 |---|---|
-| Overview | Volume, Google rating, sentiment, owner reply rate, social enquiries, three headline insights |
-| Trends over time | Volume, Google rating, net sentiment and themes by year, quarter or month |
-| Experience drivers | Which themes guests talk about, how far each one moves the rating, Google sub-ratings, hotel highlight tags |
+| Overview | Volume, average rating, rating by review site, sentiment by channel, owner reply rate, social enquiries, three headline insights |
+| Trends over time | Volume, rating, net sentiment and themes by year, quarter or month |
+| Experience drivers | Which themes guests talk about, how far each one moves the rating, sub-ratings, Google hotel highlight tags |
 | Pain points | "Fix first" ranking (negative mentions × rating drop), complaint trends, unhappy guest quotes |
 | Social & demand | Booking / price / location enquiries per quarter, comment intent, reel reach, top reels, posting activity |
 | Guest segments | Families, couples, friends, solo; vacation vs business; Local Guides |
-| Staff recognition | Staff members guests name in Google reviews: mentions, stars of those reviews, praise vs criticism, quotes |
+| Staff recognition | Staff members guests name in reviews on any review site: mentions, stars of those reviews, praise vs criticism, quotes |
 | Review explorer | Search and filter every review and comment, export to CSV |
 
 Each page shows a **Data used** label. Experience drivers, Pain points, Guest segments and Staff recognition use
-Google reviews only (star ratings are the main measure); Social & demand uses Instagram and
-Facebook only. On those pages the platform filter is replaced by a fixed "Sources" label.
-Overview, Trends and the Review explorer use all sources and keep the platform filter. The year
+the six review sites (star ratings are the main measure); Social & demand uses Instagram and
+Facebook only. On those pages the sources filter is replaced by a fixed label.
+Overview, Trends and the Review explorer use all sources and keep the sources filter. The year
 range applies everywhere.
 
 ## Run it (Windows)
@@ -36,9 +41,22 @@ python set_password.py        # creates your login and a SECRET_KEY in .env
 python app.py                 # open http://127.0.0.1:8050
 ```
 
-The app finds the newest `La Cabana Social Comments*.xlsx` in `../data/` (that is, `VOC-LA-Cabana\data`)
-or `./data/`. To use another file, set `LACABANA_WORKBOOK` in `.env`. Results are cached
-in `.cache/` and rebuilt automatically when the workbook changes.
+The app uses the newest `data/lacabana_data*.pkl` if there is one (or `LACABANA_PICKLE` in `.env`).
+Otherwise it reads the newest `La Cabana Social Comments*.xlsx` in `../data/` (that is,
+`VOC-LA-Cabana\data`) or `./data/` with the built-in analysis (`LACABANA_WORKBOOK` picks another
+file); those results are cached in `.cache/`.
+
+## Build and check the data file
+
+```powershell
+python build_pickle.py                       # newest workbook -> data\lacabana_data.pkl, then checks it
+python build_pickle.py --verify data\lacabana_data.pkl
+python -m pytest tests                       # the test cases
+```
+
+Or open `Notebooks/Build_and_Verify_Dashboard_Pickle.ipynb`: it builds the file, shows the
+column contract, has a cell to swap in your own analysis, saves, re-loads it the way the server
+does and runs the tests.
 
 For a shared server use a production server instead of `python app.py`:
 `waitress-serve --port=8050 app:server` (Windows) or `gunicorn app:server` (Linux),
@@ -46,8 +64,8 @@ behind HTTPS.
 
 ## Deploy on Render
 
-See [docs/deploy-render.md](docs/deploy-render.md). The workbook stays out of git: admins upload it at
-`/admin/data` and it is kept on a Render disk. Production entry point: `gunicorn wsgi:app`.
+See [docs/deploy-render.md](docs/deploy-render.md). The data stays out of git: admins upload the
+data file at `/admin/data` and it is kept on a Render disk. Production entry point: `gunicorn wsgi:app`.
 
 ## Sign-in
 
@@ -60,7 +78,7 @@ See [docs/deploy-render.md](docs/deploy-render.md). The workbook stays out of gi
 
 ## How the analysis works
 
-* **Sentiment**: Google reviews use the star rating (4–5 positive, 3 neutral, 1–2 negative).
+* **Sentiment**: reviews use the star rating (4–5 positive, 3 neutral, 1–2 negative; sites out of 10 are halved).
   Social comments use a word and emoji lexicon (English + Hinglish, with negation such as
   *not good* / *accha nahi*). See `lacabana/nlp.py`.
 * **Themes**: 12 resort themes (Rooms & Cottages, Food & Dining, Staff & Service, Beach &
@@ -90,10 +108,14 @@ Labels are cached in `Notebooks/llm_cache/`.
 app.py               Dash app, pages and callbacks
 wsgi.py              server entry point (starts even before data is uploaded)
 render.yaml          Render Blueprint (web service + disk)
-lacabana/upload.py   /admin/data page for uploading the workbook
+lacabana/upload.py   /admin/data page for uploading the data file
+lacabana/schema.py   data file format, checks, safe loading, save/verify helpers
+build_pickle.py      builds and checks the data file from the workbook
+tests/               test cases (python -m pytest tests)
+docs/                deployment guide and data file format
 set_password.py      creates logins in .env
 lacabana/auth.py     sign-in page and session guard
-lacabana/data.py     loads the workbook into tidy tables
+lacabana/data.py     reads the workbook (all sites) into tidy tables; loads the data file
 lacabana/nlp.py      sentiment, themes, intent rules
 lacabana/staff.py    finds staff names in reviews (uses staff_roster.csv)
 staff_roster.csv     staff names, spellings and teams

@@ -8,6 +8,7 @@ Tables returned by `load()`:
 """
 from __future__ import annotations
 
+import os
 import pickle
 import re
 from dataclasses import dataclass
@@ -15,9 +16,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import config, nlp, staff as staff_mod
+from . import config, nlp, schema, staff as staff_mod
+from .schema import CHANNELS, PLATFORMS, REVIEW_SITES, SOCIAL_SITES, channel_of  # noqa: F401
 
-CACHE_VERSION = 5
+CACHE_VERSION = 6
 RESORT_HANDLES = {"lacabanaresort", "la cabana beach and spa", "la cabana beach & spa"}
 
 
@@ -225,9 +227,131 @@ def _posts(book) -> pd.DataFrame:
     return posts
 
 
-def _build(path: Path) -> Data:
+# ------------------------------------------------------------- other review sites
+# Rated review sites, in REVIEW_SITES order, decide which copy of a cross-posted review is kept.
+
+
+def _traveller(raw) -> tuple[str | None, str | None]:
+    """Site traveller type -> (trip_type, travel_group) on the Google scale."""
+    t = str(raw or "").lower()
+    if not t or t in ("nan", "all"):
+        return None, None
+    trip = "Business" if "business" in t else "Vacation"
+    if "famil" in t or "kid" in t or "child" in t:
+        group = "Family"
+    elif "couple" in t:
+        group = "Couple"
+    elif "solo" in t:
+        group = "Solo"
+    elif "friend" in t or "group" in t:
+        group = "Friends"
+    else:
+        group = None
+    return trip, group
+
+
+def _join_text(title, body) -> str:
+    title = "" if title is None or title != title else str(title).strip()
+    body = "" if body is None or body != body else str(body).strip()
+    if title and body and not body.lower().startswith(title.lower()[:30]):
+        return f"{title}. {body}"
+    return body or title
+
+
+def _month(s: pd.Series) -> pd.Series:
+    """'Dec 2026', 'December 2026', '13 Dec, 2026' -> dates."""
+    return pd.to_datetime(s.astype(str).str.replace(",", "", regex=False), errors="coerce", format="mixed")
+
+
+def _site_frame(platform, g, *, rating, title, text, date, traveller=None, reply=None, sub=None, prefix):
+    trav = (traveller.map(_traveller) if traveller is not None else pd.Series([(None, None)] * len(g), index=g.index))
+    sub = sub.map(_subratings) if sub is not None else pd.Series([{}] * len(g), index=g.index)
+    out = pd.DataFrame({
+        "id": prefix + g["#"].astype(str),
+        "platform": platform,
+        "date": date,
+        "text": [_join_text(a, b) for a, b in zip(title if title is not None else [None] * len(g), text)],
+        "rating": pd.to_numeric(rating, errors="coerce"),
+        "role": "Guest",
+        "trip_type": [t[0] for t in trav],
+        "travel_group": [t[1] for t in trav],
+        "local_guide": False,
+        "owner_response": reply.notna() & reply.astype(str).str.strip().ne("") if reply is not None else False,
+        "sub_rooms": sub.map(lambda d: d.get("Rooms")),
+        "sub_service": sub.map(lambda d: d.get("Service")),
+        "sub_location": sub.map(lambda d: d.get("Location")),
+        "highlights": [[] for _ in range(len(g))],
+        "likes": float("nan"),
+        "intent": None, "post_key": None, "link": None,
+    })
+    if "Duplicate check" in g:
+        note = g["Duplicate check"].fillna("").astype(str)
+        # exact repeat within the sheet, or the same review on a site that ranks higher (kept there)
+        repeat = note.str.startswith("DUPLICATE")
+        rank = {p.lower(): i for i, p in enumerate(REVIEW_SITES)}
+        other = note.str.extract(r"same review text on ([A-Za-z.]+)", expand=False).str.lower().map(rank)
+        higher = other.notna() & (other < rank[platform.lower()])
+        out = out[~(repeat | higher).values]
+    return out
+
+
+def _review_sites(book) -> pd.DataFrame:
+    frames = []
+    t = _sheet(book, "TripAdvisor Reviews 2024+")
+    if not t.empty:
+        frames.append(_site_frame("TripAdvisor", t, rating=t["Rating (normalized /5)"], title=t["Title"],
+                                  text=t["Review text"], date=pd.to_datetime(t["Written (approx date)"], errors="coerce"),
+                                  traveller=t["Trip type"], reply=t["Owner response"], sub=t["Sub-ratings (of 5)"],
+                                  prefix="TA-"))
+    m = _sheet(book, "MakeMyTrip Reviews 2024+")
+    if not m.empty:
+        frames.append(_site_frame("MakeMyTrip", m, rating=m["Rating (normalized /5)"], title=m["Title"],
+                                  text=m["Review text"], date=_month(m["Travel month"]), traveller=m["Traveller type"],
+                                  reply=m["Hotel reply"], prefix="MMT-"))
+    a = _sheet(book, "Agoda Reviews 2024+")
+    if not a.empty:
+        frames.append(_site_frame("Agoda", a, rating=a["Rating (normalized /5)"], title=a["Title"], text=a["Review text"],
+                                  date=pd.to_datetime(a["Review date"], errors="coerce"), traveller=a["Traveller type"],
+                                  reply=a["Hotel response / extra text"], prefix="AG-"))
+    gb = _sheet(book, "Goibibo Reviews 2024+")
+    if not gb.empty:
+        frames.append(_site_frame("Goibibo", gb, rating=gb["Rating (normalized /5)"], title=None, text=gb["Review text"],
+                                  date=_month(gb["Stay date (as shown)"]), traveller=gb["Traveller type"],
+                                  reply=gb.filter(like="Management response").iloc[:, 0], prefix="GI-"))
+    bk = _sheet(book, "Booking.com Reviews 2024+")
+    if not bk.empty:
+        frames.append(_site_frame("Booking.com", bk, rating=bk["Rating (normalized /5)"],
+                                  title=bk["Review title / score label"], text=bk["Review text (liked / disliked)"],
+                                  date=pd.to_datetime(bk["Reviewed date"], errors="coerce"), traveller=bk["Traveller type"],
+                                  reply=bk["Property response"], prefix="BK-"))
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def _drop_cross_site_duplicates(v: pd.DataFrame) -> pd.DataFrame:
+    """The same guest often posts one review on several sites: keep the copy on the
+    first site in REVIEW_SITES order (Google, then TripAdvisor, ...). Matched on text of 40+ characters."""
+    key = v["text"].str.lower().str.replace(r"[^a-z0-9]+", " ", regex=True).str.strip()
+    rank = v["platform"].map({p: i for i, p in enumerate(REVIEW_SITES)})
+    rated = rank.notna() & (key.str.len() >= 40)
+    order = v.assign(_k=key, _r=rank)[rated].sort_values("_r")
+    dup_ids = order[order.duplicated("_k")]["id"]
+    return v[~v["id"].isin(dup_ids)].reset_index(drop=True)
+
+
+def build(path: Path) -> Data:
+    """Read the workbook and run the dashboard's default analysis (rule-based NLP)."""
     book = pd.read_excel(path, sheet_name=None)
-    v = pd.concat([_google(book), _social_comments(book)], ignore_index=True)
+    v = pd.concat([_google(book), _review_sites(book), _social_comments(book)], ignore_index=True)
+    v = _drop_cross_site_duplicates(v)
+    v["channel"] = v["platform"].map(channel_of)
+    # 1-5 star scale everywhere: Booking.com's 1/10 becomes 0.5 after halving, count it as 1 star.
+    v["rating"] = v["rating"].clip(lower=1, upper=5)
+    for col in ("sub_rooms", "sub_service", "sub_location"):
+        v[col] = pd.to_numeric(v[col], errors="coerce").where(lambda x: x.between(1, 5))
+    # columns only review sites fill: give social comments the same empty values
+    v["local_guide"] = v["local_guide"].fillna(False).astype(bool)
+    v["owner_response"] = v["owner_response"].fillna(False).astype(bool)
+    v["highlights"] = v["highlights"].map(lambda h: h if isinstance(h, list) else [])
     v["date"] = pd.to_datetime(v["date"])
     v["year"] = v["date"].dt.year.astype("Int64")
     v["score"] = v["text"].map(nlp.sentiment)
@@ -246,13 +370,48 @@ def _build(path: Path) -> Data:
     theme_lists = mentions.groupby("id")["theme"].apply(list)
     v["themes"] = v["id"].map(theme_lists).map(lambda x: x if isinstance(x, list) else [])
 
-    staff = staff_mod.find_mentions(v[(v.platform == "Google") & v.has_text])
+    staff = staff_mod.find_mentions(v[v.platform.isin(REVIEW_SITES) & v.has_text])
     return Data(v, mentions, _posts(book), source=path.name,
                 built=pd.Timestamp.now().strftime("%d %b %Y %H:%M"), staff=staff)
 
 
+def from_bundle(bundle: dict, name: str = "") -> Data:
+    """Data object from a validated pickle bundle. Staff mentions are found here if the bundle has none."""
+    v = bundle["verbatims"]
+    staff = bundle.get("staff")
+    if staff is None:
+        staff = staff_mod.find_mentions(v[v.platform.isin(REVIEW_SITES) & v.has_text])
+    src = bundle.get("source") or ""
+    return Data(v, bundle["mentions"], bundle["posts"], source=f"{name} ({src})" if name and src else (name or src),
+                built=bundle.get("built") or "", staff=staff)
+
+
+def find_pickle() -> Path | None:
+    """LACABANA_PICKLE, else the newest lacabana_data*.pkl in the data folder(s)."""
+    explicit = os.environ.get("LACABANA_PICKLE")
+    if explicit:
+        return Path(explicit)
+    files = []
+    for folder in ([config.DATA_DIR] if config.DATA_DIR else []) + [config.ROOT / "data"]:
+        files += [f for f in Path(folder).glob(config.PICKLE_GLOB) if f.is_file()]
+    return max(files, key=lambda f: f.stat().st_mtime) if files else None
+
+
 def load() -> Data:
-    """Load (and cache) the workbook. The cache refreshes when the file changes."""
+    """The dashboard's data: a dashboard pickle if there is one, else built from the newest workbook."""
+    pk = find_pickle()
+    if pk is not None:
+        bundle = schema.load_pickle(pk)
+        rep = schema.validate(bundle)
+        if not rep.ok:
+            raise ValueError(f"{pk.name} does not match the dashboard format:\n{rep}")
+        print(f"Dashboard data: {pk}")
+        return from_bundle(bundle, pk.name)
+    return load_workbook()
+
+
+def load_workbook() -> Data:
+    """Build from the workbook (cached in .cache/data.pkl until the file or staff_roster.csv changes)."""
     path = config.workbook_path()
     config.CACHE_DIR.mkdir(exist_ok=True)
     roster = staff_mod.ROSTER_PATH
@@ -267,7 +426,7 @@ def load() -> Data:
                 return data
         except Exception:
             pass
-    data = _build(path)
+    data = build(path)
     with open(cache, "wb") as fh:
         pickle.dump((stamp, data), fh)
     return data

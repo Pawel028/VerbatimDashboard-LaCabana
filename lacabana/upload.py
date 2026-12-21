@@ -1,6 +1,8 @@
-"""/admin/data: signed-in admins upload a new workbook straight to the server's data folder.
+"""/admin/data: signed-in admins upload a new dashboard data file (a pickle).
 
-The workbook never goes into git. On Render it is saved on the persistent disk
+Make the file with build_pickle.py or the notebook Notebooks/Build_and_Verify_Dashboard_Pickle.ipynb.
+It is checked (safe loading + the format in lacabana/schema.py) before it replaces the
+current data. The data never goes into git: on Render it is saved on the persistent disk
 (LACABANA_DATA_DIR). Only user names listed in DASHBOARD_ADMINS may upload.
 """
 from __future__ import annotations
@@ -13,13 +15,17 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 
-import pandas as pd
 from flask import Flask, request, session
 
-from . import config
+from . import config, schema
 
-REQUIRED_SHEETS = {"google reviews"}
-MAX_MB = 50
+MAX_MB = 100
+KEEP = 3
+
+
+def pd_version() -> str:
+    import pandas as pd
+    return pd.__version__
 
 
 def _target_dir() -> Path:
@@ -33,12 +39,15 @@ def _page(body: str) -> str:
 def _form(message: str = "", ok: bool = False) -> str:
     token = secrets.token_urlsafe(24)
     session["upload_csrf"] = token
-    try:
-        current = config.workbook_path()
+    from .data import find_pickle
+    current = find_pickle()
+    if current is not None and current.exists():
         cur = (f"<p class='login-sub'>In use now: <b>{escape(current.name)}</b><br>"
                f"uploaded {datetime.fromtimestamp(current.stat().st_mtime):%d %b %Y %H:%M}</p>")
-    except FileNotFoundError:
-        cur = "<p class='login-sub'>No workbook on the server yet. Upload one to start the dashboard.</p>"
+    elif config.has_workbook():
+        cur = "<p class='login-sub'>In use now: the workbook on this computer (no data file uploaded yet).</p>"
+    else:
+        cur = "<p class='login-sub'>No data on the server yet. Upload a data file to start the dashboard.</p>"
     note = ""
     if message:
         note = f'<div class="{"login-ok" if ok else "login-error"}" role="alert">{message}</div>'
@@ -46,8 +55,10 @@ def _form(message: str = "", ok: bool = False) -> str:
       <h2>Dashboard data</h2>{cur}{note}
       <form method="post" enctype="multipart/form-data" class="upload-form">
         <input type="hidden" name="csrf" value="{token}">
-        <label for="workbook">La Cabana Social Comments workbook (.xlsx)</label>
-        <input id="workbook" name="workbook" type="file" accept=".xlsx" required>
+        <label for="datafile">Dashboard data file (lacabana_data….pkl)</label>
+        <input id="datafile" name="datafile" type="file" accept=".pkl" required>
+        <p class="login-foot upload-hint">Made with build_pickle.py or the Build and Verify notebook.
+        It is checked before it replaces the current data.</p>
         <button type="submit">Upload and refresh</button>
       </form>
       <p class="login-foot"><a href="/">Back to the dashboard</a> · <a href="/logout">Sign out</a></p>""")
@@ -73,7 +84,7 @@ def init_upload(server: Flask) -> None:
         if not user:                      # the login guard normally catches this first
             return _page("<h2>Please sign in</h2><p><a href='/login'>Sign in</a></p>"), 401
         if user not in config.ADMINS:
-            if not config.has_workbook():
+            if not config.has_data():
                 return _page("<h2>Almost ready</h2><p class='login-sub'>The dashboard data has not been loaded yet. "
                              "Please try again later.</p><p class='login-foot'><a href='/logout'>Sign out</a></p>"), 503
             return _page("<h2>Not allowed</h2><p class='login-sub'>Your account can view the dashboard "
@@ -83,31 +94,35 @@ def init_upload(server: Flask) -> None:
 
         if not hmac.compare_digest(request.form.get("csrf", ""), session.get("upload_csrf", "")):
             return _form("The form expired. Please try again."), 400
-        f = request.files.get("workbook")
-        if not f or not f.filename.lower().endswith(".xlsx"):
-            return _form("Please choose an .xlsx file."), 400
+        f = request.files.get("datafile")
+        if not f or not f.filename.lower().endswith(".pkl"):
+            return _form("Please choose a .pkl data file."), 400
+        raw = f.read()
+        try:
+            bundle = schema.load_pickle(raw)
+        except schema.UnsafePickle as e:
+            return _form(f"Rejected for safety: {escape(str(e))}"), 400
+        except Exception as e:
+            return _form(f"That file could not be read ({escape(type(e).__name__)}). Build it with pandas "
+                         f"{escape(pd_version())}, the version on this server."), 400
+        rep = schema.validate(bundle)
+        if not rep.ok:
+            items = "".join(f"<li>{escape(e)}</li>" for e in rep.errors[:8])
+            more = f"<li>… and {len(rep.errors) - 8} more</li>" if len(rep.errors) > 8 else ""
+            return _form(f"Not accepted: the file does not match the dashboard format.<ul>{items}{more}</ul>"), 400
         folder = _target_dir()
         folder.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y-%m-%d %H%M%S")
+        final = folder / f"lacabana_data {stamp}.pkl"
         tmp = folder / f".upload-{secrets.token_hex(6)}.tmp"
-        f.save(tmp)
-        try:
-            sheets = {s.strip().lower() for s in pd.ExcelFile(tmp).sheet_names}
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            return _form("That file could not be read as an Excel workbook."), 400
-        missing = REQUIRED_SHEETS - sheets
-        if missing:
-            tmp.unlink(missing_ok=True)
-            return _form(f"That workbook has no {', '.join(sorted(missing))} sheet."), 400
-        final = folder / f"La Cabana Social Comments {stamp}.xlsx"
+        tmp.write_bytes(raw)
         tmp.replace(final)
-        # keep the three newest uploads, remove older ones
-        old = sorted(folder.glob(config.WORKBOOK_GLOB), key=lambda p: p.stat().st_mtime, reverse=True)[3:]
+        old = sorted(folder.glob(config.PICKLE_GLOB), key=lambda p: p.stat().st_mtime, reverse=True)[KEEP:]
         for p in old:
             p.unlink(missing_ok=True)
+        counts = ", ".join(f"{k} {n:,}" for k, n in rep.summary.get("voices per platform", {}).items())
         reloaded = _reload_workers()
-        msg = (f"Uploaded <b>{escape(f.filename)}</b>. "
+        msg = (f"Uploaded <b>{escape(f.filename)}</b> ({escape(counts)}). "
                + ("The dashboard is reloading with the new data; give it half a minute."
                   if reloaded else "Restart the app to load the new data."))
         return _form(msg, ok=True)

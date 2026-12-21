@@ -137,3 +137,5 @@ a { color: var(--ocean); }
 .login-foot a, .login-sub a { color: var(--ocean); }
 .userbox .datalink { color: var(--ink-soft); font-size: 13px; text-decoration: none; margin-right: 4px; }
 .userbox .datalink:hover { color: var(--ocean); }
+.dd-sources { min-width: 260px; max-width: 520px; }
+.dd-sources .Select-control, .dd-sources .dash-dropdown { min-height: 34px; }

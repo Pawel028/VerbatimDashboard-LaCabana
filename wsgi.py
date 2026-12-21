@@ -34,7 +34,7 @@ class _Dispatcher:
         self._lock = threading.Lock()
 
     def _app(self):
-        if self._real is None and config.has_workbook():
+        if self._real is None and config.has_data():
             with self._lock:
                 if self._real is None:
                     import app as dashboard   # builds the data on import
